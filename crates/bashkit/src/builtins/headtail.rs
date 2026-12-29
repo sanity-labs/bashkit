@@ -345,6 +345,71 @@ impl LivePart {
     }
 }
 
+/// A suffix is accumulated backwards so even a single long final line
+/// costs linear time. Count a trailing LF as part of the final record.
+async fn select_file(
+    mut reader: super::segments::Reader,
+    selection: Selection,
+    unit: Unit,
+    out: &mut crate::limits::BudgetedBytes,
+) -> Result<()> {
+    use super::segments::BLOCK;
+    let mut end = reader.size;
+    let mut part = LivePart::new(selection, unit);
+    if unit == Unit::Bytes {
+        match selection {
+            Selection::First(n) => end = end.min(n as u64),
+            Selection::From(n) => reader.pos = end.min(n.saturating_sub(1) as u64),
+            Selection::Last(n) => reader.pos = end.saturating_sub(n as u64),
+            Selection::AllButLast(n) => end = end.saturating_sub(n as u64),
+        }
+        part = None;
+    } else if let Selection::Last(mut left) | Selection::AllButLast(mut left) = selection {
+        let suffix = matches!(selection, Selection::Last(_));
+        let mark = out.len();
+        let mut block = crate::limits::BudgetedBytes::new(reader.budget.as_ref())?;
+        while end > 0 && left > 0 {
+            let n = reader.allowance(end)?;
+            let start = end - n as u64;
+            reader.pos = start;
+            block.truncate(0);
+            while reader.pos < end {
+                block.try_extend_from_slice(reader.next((end - reader.pos) as usize).await?)?;
+            }
+            let mut at = 0;
+            for (i, &b) in block.iter().enumerate().rev() {
+                if b == b'\n' && start + i as u64 + 1 < reader.size {
+                    left -= 1;
+                    if left == 0 {
+                        at = i + 1;
+                        break;
+                    }
+                }
+            }
+            if suffix {
+                block[at..].reverse();
+                out.try_extend_from_slice(&block[at..])?;
+            }
+            end = start + at as u64;
+        }
+        if suffix {
+            out[mark..].reverse();
+            return Ok(());
+        }
+        reader.pos = 0;
+    }
+    while reader.pos < end && !part.as_ref().is_some_and(LivePart::is_done) {
+        let bytes = reader
+            .next((end - reader.pos).min(BLOCK as u64) as usize)
+            .await?;
+        out.try_extend_from_slice(match &mut part {
+            Some(part) => part.take(bytes),
+            None => bytes,
+        })?;
+    }
+    Ok(())
+}
+
 /// Shared head/tail driver.
 async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
     let opts = match parse_args(cmd, ctx.args) {
@@ -357,7 +422,9 @@ async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
         opts.files.push("-".to_string());
     }
 
-    let mut out = Vec::new();
+    // Buffered stdin is already admitted. Lease the result separately
+    // when a file view starts growing it independently of the input.
+    let mut out = crate::limits::BudgetedBytes::new(None)?;
     let mut stderr = String::new();
     let multiple_files = match opts.headers {
         Headers::Auto => opts.files.len() > 1,
@@ -367,15 +434,22 @@ async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
     let mut printed_any = false;
     let live = ctx.stdin_stream().is_some();
     for file in &opts.files {
+        let mut reader = None;
         let data = if file == "-" {
-            if live && let Some(mut part) = LivePart::new(opts.selection, opts.unit) {
+            if let Some(input) = ctx.take_reader() {
+                reader = Some(input);
+                Vec::new()
+            } else if live && let Some(mut part) = LivePart::new(opts.selection, opts.unit) {
                 if multiple_files {
-                    out.extend_from_slice(b"==> standard input <==\n");
+                    out.try_extend_from_slice(b"==> standard input <==\n")?;
                 }
                 if let Some(stdout) = ctx.stdout_stream()
-                    && !stdout.write(&std::mem::take(&mut out)).await?
+                    && !stdout.write(&out).await?
                 {
                     return Ok(super::broken_pipe());
+                }
+                if ctx.stdout_stream().is_some() {
+                    out.truncate(0);
                 }
                 if part.is_done() {
                     break;
@@ -385,12 +459,49 @@ async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
                     !part.is_done()
                 };
                 match super::filter_live(&ctx, <[u8]>::len, step).await? {
-                    Some(rest) => out.extend(rest),
+                    Some(rest) => out.try_extend_from_slice(&rest)?,
                     None => return Ok(super::broken_pipe()),
                 }
                 break;
+            } else if live && let Selection::Last(n) = opts.selection {
+                if n == 0 {
+                    return Ok(ExecResult::ok_bytes(out.into_parts().0));
+                }
+                let mut input = super::InputChunks::stdin(&ctx)?;
+                let mut tail = crate::limits::BudgetedBytes::new(
+                    ctx.shell.as_ref().map(|s| s.execution_budget),
+                )?;
+                // Count only new delimiters. Re-scanning a growing
+                // unterminated line at every pipe write would be quadratic.
+                let mut lines = 0usize;
+                let mut start = 0;
+                while let Some(piece) = input.next(<[u8]>::len).await? {
+                    tail.try_extend_from_slice(&piece)?;
+                    if opts.unit == Unit::Bytes {
+                        start = tail.len().saturating_sub(n);
+                    } else {
+                        lines += piece.iter().filter(|&&b| b == b'\n').count();
+                        let keep = n.saturating_sub(usize::from(tail.last() != Some(&b'\n')));
+                        while lines > keep {
+                            let end = tail[start..]
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .expect("counted LF");
+                            start += end + 1;
+                            lines -= 1;
+                        }
+                    }
+                    if start > 0 && start >= tail.len() - start {
+                        let remaining = tail.len() - start;
+                        tail.copy_within(start.., 0);
+                        tail.truncate(remaining);
+                        start = 0;
+                    }
+                }
+                tail.into_parts().0
+            } else {
+                ctx.stdin_to_end().await?.as_bytes().to_vec()
             }
-            ctx.stdin_to_end().await?.as_bytes().to_vec()
         } else if let Selection::First(n) = opts.selection
             && let Some(device) = EndlessDevice::open(&*ctx.fs, ctx.cwd, file).await
         {
@@ -417,7 +528,18 @@ async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
             } else {
                 vfs_join(ctx.cwd, file)
             };
-            match ctx.fs.read_file(&path).await {
+            let opened = match super::segments::Reader::open(&ctx, &path).await {
+                Ok(Some(input)) => {
+                    reader = Some(input);
+                    Ok(Vec::new())
+                }
+                Ok(None) => ctx.fs.read_file(&path).await,
+                Err(e @ (crate::Error::ResourceLimit(_) | crate::Error::Cancelled)) => {
+                    return Err(e);
+                }
+                Err(e) => Err(e),
+            };
+            match opened {
                 Ok(content) => content,
                 Err(e) => {
                     let reason = crate::error::io_error_reason(&e);
@@ -439,16 +561,24 @@ async fn run(cmd: &str, ctx: Context<'_>) -> Result<ExecResult> {
         };
         if multiple_files {
             if printed_any {
-                out.push(b'\n');
+                out.try_push(b'\n')?;
             }
             let name = if file == "-" { "standard input" } else { file };
-            out.extend_from_slice(format!("==> {name} <==\n").as_bytes());
+            out.try_extend_from_slice(format!("==> {name} <==\n").as_bytes())?;
         }
         printed_any = true;
-        out.extend_from_slice(select(&data, opts.selection, opts.unit));
+        if let Some(reader) = reader {
+            if let Some(budget) = reader.budget.as_ref() {
+                let (bytes, lease) = out.into_parts();
+                out = crate::limits::BudgetedBytes::adopt(bytes, lease, budget)?;
+            }
+            select_file(reader, opts.selection, opts.unit, &mut out).await?;
+        } else {
+            out.try_extend_from_slice(select(&data, opts.selection, opts.unit))?;
+        }
     }
 
-    let mut result = ExecResult::ok_bytes(out);
+    let mut result = ExecResult::ok_bytes(out.into_parts().0);
     if !stderr.is_empty() {
         result.stderr = stderr.into();
         result.exit_code = 1;

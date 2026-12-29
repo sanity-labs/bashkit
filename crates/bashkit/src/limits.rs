@@ -1153,6 +1153,12 @@ impl ExecutionBudget {
         self.inner.work_units.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn remaining_input(&self) -> u64 {
+        self.inner
+            .max_input_bytes
+            .saturating_sub(self.inner.input_bytes.load(Ordering::Relaxed))
+    }
+
     /// Consume bytes read or materialized by a request consumer.
     pub fn consume_input(&self, bytes: usize) -> Result<(), LimitExceeded> {
         self.check()?;

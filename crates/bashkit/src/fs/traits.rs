@@ -207,6 +207,24 @@ pub trait FileSystemExt: Send + Sync {
     }
 }
 
+/// A stable view of one regular file, independent of later path changes.
+/// Implementations must enforce the same access policy as a whole-file read.
+#[async_trait]
+pub trait ReadHandle: Send {
+    /// Size in bytes of this version.
+    fn size(&self) -> u64;
+
+    /// True only for guaranteed UTF-8 without NUL. This lets search stop
+    /// before EOF without missing a binary marker later in the file.
+    fn is_text(&self) -> bool {
+        false
+    }
+
+    /// Read at most `dst.len()` bytes. Short reads are allowed. Return zero
+    /// only at EOF or for an empty destination. Report storage errors directly.
+    async fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize>;
+}
+
 /// Async virtual filesystem trait.
 ///
 /// This trait defines the core interface for all filesystem implementations in
@@ -267,6 +285,12 @@ pub trait FileSystemExt: Send + Sync {
 /// - [`NamespaceFs`](crate::NamespaceFs) - Static tree of rebased mounts
 #[async_trait]
 pub trait FileSystem: FileSystemExt {
+    /// Optionally open a pinned, seekable read view. Return `Ok(None)` to
+    /// use the existing buffered interface. Errors never request fallback.
+    async fn open_read(&self, _path: &Path) -> Result<Option<Box<dyn ReadHandle>>> {
+        Ok(None)
+    }
+
     /// Read a file's contents as bytes.
     ///
     /// # Errors

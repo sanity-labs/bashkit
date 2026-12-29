@@ -189,6 +189,13 @@ impl FileSystemExt for StdStreamsFs {
 
 #[async_trait]
 impl FileSystem for StdStreamsFs {
+    async fn open_read(&self, path: &Path) -> Result<Option<Box<dyn super::ReadHandle>>> {
+        if std_stream_fd(path).is_some() {
+            return Ok(None);
+        }
+        self.inner.open_read(path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

@@ -483,6 +483,13 @@ impl RootFs {
 
 #[async_trait]
 impl FileSystem for RootFs {
+    async fn open_read(&self, path: &Path) -> Result<Option<Box<dyn super::ReadHandle>>> {
+        if self.served_by_sys(path).await.is_some() {
+            return Ok(None);
+        }
+        self.inner.open_read(path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

@@ -443,8 +443,8 @@ pub use search::{
 };
 pub(crate) use std_streams::{StdStreamsFs, args_name_std_stream};
 pub use traits::{
-    DirEntry, DirListing, FileSystem, FileSystemExt, FileType, Metadata, WalkOptions, fs_errors,
-    walk_with_read_dir,
+    DirEntry, DirListing, FileSystem, FileSystemExt, FileType, Metadata, ReadHandle, WalkOptions,
+    fs_errors, walk_with_read_dir,
 };
 
 use crate::error::Result;

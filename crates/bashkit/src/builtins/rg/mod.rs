@@ -24,6 +24,8 @@
 //!   only those the listing shows; "inside a git repo" is carried down the
 //!   walk instead of a `stat` per ancestor.
 
+mod segmented;
+
 use crate::shared_sort::SharedSort as _;
 use async_trait::async_trait;
 use fancy_regex::RegexBuilder as FancyRegexBuilder;
@@ -3095,32 +3097,38 @@ async fn collect_rg_inputs(
     budget: &mut RgReadBudget,
     out: &mut RgSearch<'_>,
 ) -> std::result::Result<(), Box<ExecResult>> {
+    if opts.paths.is_empty()
+        && !opts.stdin_consumed_for_patterns
+        && let Some(stdin) = ctx.stdin
+    {
+        if let Some(reader) = ctx.take_reader() {
+            out.read_view(reader, "(stdin)".to_owned(), true, None, budget)
+                .await;
+            return Ok(());
+        }
+        let stdin = stdin.to_string();
+        budget.charge(stdin.len());
+        out.push(RgInput::explicit("(stdin)", stdin));
+        return Ok(());
+    }
+
+    if let Some(inputs) = try_indexed_search(&*ctx.fs, opts, ctx.cwd).await {
+        for (path, display, explicit) in inputs {
+            if budget.exhausted() || out.stopped() {
+                break;
+            }
+            search_path(&*ctx.fs, &path, display, explicit, ctx.cwd, budget, out).await;
+        }
+        return Ok(());
+    }
+
     if opts.paths.is_empty() {
-        if !opts.stdin_consumed_for_patterns
-            && let Some(stdin) = ctx.stdin
-        {
-            let stdin = stdin.to_string();
-            budget.charge(stdin.len());
-            out.push(RgInput::explicit("(stdin)", stdin));
-            return Ok(());
-        }
-
-        if let Some(inputs) = try_indexed_search(&*ctx.fs, opts, ctx.cwd, budget).await {
-            inputs.into_iter().for_each(|input| out.push(input));
-            return Ok(());
-        }
-
         let root = RgSearchRoot {
             logical: ctx.cwd.to_path_buf(),
             actual: ctx.cwd.to_path_buf(),
             display_hint: RgDisplayHint::None,
         };
         stream_rg_roots(&*ctx.fs, vec![root], opts, ctx.cwd, budget, out).await;
-        return Ok(());
-    }
-
-    if let Some(inputs) = try_indexed_search(&*ctx.fs, opts, ctx.cwd, budget).await {
-        inputs.into_iter().for_each(|input| out.push(input));
         return Ok(());
     }
 
@@ -3150,16 +3158,16 @@ async fn collect_rg_inputs(
                 if budget.exhausted() || out.stopped() {
                     break;
                 }
-                match read_rg_text_file(&*ctx.fs, &path, ctx.cwd, p, opts).await {
-                    Ok(text) => {
-                        budget.charge(text.len());
-                        out.push(RgInput::explicit(
-                            apply_path_separator_to_display(p, opts),
-                            text,
-                        ));
-                    }
-                    Err(e) => out.error(&e.stderr),
-                }
+                search_path(
+                    &*ctx.fs,
+                    &path,
+                    apply_path_separator_to_display(p, opts),
+                    true,
+                    ctx.cwd,
+                    budget,
+                    out,
+                )
+                .await;
             }
         }
     }
@@ -3184,6 +3192,7 @@ async fn collect_rg_inputs(
 /// the budget instead of reading everything. Reading stops at the first
 /// refused charge; the caller turns it into the limit error.
 struct RgReadBudget {
+    failure: Option<crate::Error>,
     budget: Option<crate::limits::ExecutionBudget>,
     exceeded: Option<crate::limits::LimitExceeded>,
 }
@@ -3193,6 +3202,7 @@ impl RgReadBudget {
         Self {
             budget,
             exceeded: None,
+            failure: None,
         }
     }
 
@@ -3220,7 +3230,7 @@ impl RgReadBudget {
     }
 
     fn exhausted(&self) -> bool {
-        self.exceeded.is_some()
+        self.failure.is_some() || self.exceeded.is_some()
     }
 }
 
@@ -4222,9 +4232,35 @@ async fn read_rg_candidate(
         return;
     }
     let display = candidate_display_path(&file, cwd, opts);
-    match read_rg_text_file(fs, &file.actual, cwd, &display, opts).await {
+    search_path(fs, &file.actual, display, file.explicit, cwd, budget, out).await;
+}
+
+async fn search_path(
+    fs: &dyn crate::fs::FileSystem,
+    path: &Path,
+    display: String,
+    explicit: bool,
+    cwd: &Path,
+    budget: &mut RgReadBudget,
+    out: &mut RgSearch<'_>,
+) {
+    let opts = out.opts;
+    match fs.open_read(path).await {
+        Ok(Some(handle)) => {
+            let reader = super::segments::Reader::new(handle, budget.budget.clone());
+            out.read_view(reader, display, explicit, Some((path, cwd)), budget)
+                .await;
+            return;
+        }
+        Err(e) => {
+            out.read_error(&display, e, budget);
+            return;
+        }
+        Ok(None) => {}
+    }
+    match read_rg_text_file(fs, path, cwd, &display, opts).await {
         Ok(text) if !budget.charge(text.len()) => {}
-        Ok(text) if file.explicit => out.push(RgInput::explicit(display, text)),
+        Ok(text) if explicit => out.push(RgInput::explicit(display, text)),
         Ok(text) => out.push(RgInput::discovered(display, text)),
         Err(e) => out.error(&e.stderr),
     }
@@ -4236,12 +4272,13 @@ fn candidate_display_path(file: &RgFileCandidate, cwd: &Path, opts: &RgOptions) 
         .unwrap_or_else(|| display_path_for(&file.logical, cwd, file.display_hint.root_arg(), opts))
 }
 
+/// Resolve all providers before emitting results. If one declines we can
+/// still walk the roots without duplicates. Keep only names between opens.
 async fn try_indexed_search(
     fs: &dyn crate::fs::FileSystem,
     opts: &RgOptions,
     cwd: &Path,
-    budget: &mut RgReadBudget,
-) -> Option<Vec<RgInput>> {
+) -> Option<Vec<(PathBuf, String, bool)>> {
     let index_can_use_literal = opts.fixed_strings && !opts.word_boundary && !opts.line_regexp;
     if opts.invert_match
         || opts.files_without_matches
@@ -4339,22 +4376,8 @@ async fn try_indexed_search(
                     continue;
                 }
             }
-            if budget.exhausted() {
-                break;
-            }
-            if let Ok(content) = fs.read_file(&candidate).await {
-                let display = display_path_for(&candidate, cwd, root_arg.as_deref(), opts);
-                let content = decode_rg_content(&content, opts);
-                if !budget.charge(content.len()) {
-                    break;
-                }
-                let input = if explicit_file_match {
-                    RgInput::explicit(display, content)
-                } else {
-                    RgInput::discovered(display, content)
-                };
-                inputs.push(input);
-            }
+            let display = display_path_for(&candidate, cwd, root_arg.as_deref(), opts);
+            inputs.push((candidate, display, explicit_file_match));
         }
     }
 
@@ -4980,6 +5003,54 @@ fn format_rg_multiline_replacement(
 
 fn first_nul_offset(content: &str) -> Option<usize> {
     content.as_bytes().iter().position(|&byte| byte == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_selected_line(
+    output: &mut String,
+    output_limit: usize,
+    filename: &str,
+    line_show_filename: bool,
+    line_idx: usize,
+    line: RgLine<'_>,
+    regex: &RgMatcher,
+    opts: &RgOptions,
+) {
+    let record_terminator = rg_record_terminator(opts);
+    write_rg_prefix(
+        output,
+        RgPrefix {
+            filename,
+            show_filename: line_show_filename,
+            line_numbers: opts.line_numbers,
+            line_idx,
+            column: if opts.column && !opts.invert_match {
+                regex.find(line.match_text).map(|mat| mat.start() + 1)
+            } else {
+                None
+            },
+            byte_offset: if opts.byte_offset {
+                Some(line.start_offset)
+            } else {
+                None
+            },
+            separator: opts.field_match_separator.as_str(),
+            null_path_separator: opts.null,
+            color: opts.color_enabled(),
+            color_scheme: &opts.color_scheme,
+            hyperlink_format: opts.hyperlink_format.as_deref(),
+        },
+    );
+    output.push_str(&format_rg_output_line(
+        line.text,
+        line.match_text,
+        regex,
+        opts,
+        true,
+        rg_output_remaining(output, output_limit),
+    ));
+    output.push(record_terminator);
+    truncate_rg_output(output, output_limit);
 }
 
 fn format_rg_line(
@@ -5886,6 +5957,9 @@ impl Builtin for Rg {
         };
         if let Err(result) = collect_rg_inputs(ctx, &opts, &mut read_budget, &mut search).await {
             return Ok(*result);
+        }
+        if let Some(error) = read_budget.failure {
+            return Err(error);
         }
         if let Some(result) = search.done {
             return Ok(result);
@@ -7487,42 +7561,16 @@ impl RgSearch<'_> {
                 );
             } else {
                 for &line_idx in &match_lines {
-                    write_rg_prefix(
+                    write_selected_line(
                         output,
-                        RgPrefix {
-                            filename,
-                            show_filename: line_show_filename,
-                            line_numbers: opts.line_numbers,
-                            line_idx,
-                            column: if opts.column && !opts.invert_match {
-                                regex
-                                    .find(lines[line_idx].match_text)
-                                    .map(|mat| mat.start() + 1)
-                            } else {
-                                None
-                            },
-                            byte_offset: if opts.byte_offset {
-                                Some(lines[line_idx].start_offset)
-                            } else {
-                                None
-                            },
-                            separator: opts.field_match_separator.as_str(),
-                            null_path_separator: opts.null,
-                            color: opts.color_enabled(),
-                            color_scheme: &opts.color_scheme,
-                            hyperlink_format: opts.hyperlink_format.as_deref(),
-                        },
-                    );
-                    output.push_str(&format_rg_output_line(
-                        lines[line_idx].text,
-                        lines[line_idx].match_text,
+                        output_limit,
+                        filename,
+                        line_show_filename,
+                        line_idx,
+                        lines[line_idx],
                         regex,
                         opts,
-                        true,
-                        rg_output_remaining(output, output_limit),
-                    ));
-                    output.push(record_terminator);
-                    truncate_rg_output(output, output_limit);
+                    );
                 }
             }
         }

@@ -249,6 +249,13 @@ impl FileSystemExt for ProcSubFs {
 
 #[async_trait]
 impl FileSystem for ProcSubFs {
+    async fn open_read(&self, path: &Path) -> Result<Option<Box<dyn super::ReadHandle>>> {
+        match self.slot(path) {
+            Slot::Vfs => self.inner.open_read(path).await,
+            _ => Ok(None),
+        }
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

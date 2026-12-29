@@ -963,6 +963,7 @@ fn lines_len(bytes: &[u8], n: usize) -> usize {
 /// How a command uses an fd its redirects make its stdin (`<&3`).
 #[derive(Clone, Copy)]
 struct InputUse<'a> {
+    segmented: bool,
     demand: StdinDemand,
     /// `read`'s arguments: it takes one record.
     read_args: Option<&'a [String]>,
@@ -976,6 +977,7 @@ impl InputUse<'static> {
         Self {
             demand,
             read_args: None,
+            segmented: false,
             share: false,
         }
     }
@@ -8410,7 +8412,8 @@ impl Interpreter {
     fn streams_stdin(name: &str, args: &[String]) -> bool {
         (matches!(name, "cat" | "grep" | "tr" | "jq" | "xargs")
             || MIXES_FILES_AND_STDIN.contains(&name)
-            || LINE_TOOLS.contains(&name) && stdin_demand::follows_stdin(name, args))
+            || (name == "wc" || LINE_TOOLS.contains(&name))
+                && stdin_demand::follows_stdin(name, args))
             && !args.iter().any(|a| stdin_demand::is_stdin_path(a))
     }
 
@@ -8436,6 +8439,24 @@ impl Interpreter {
                 .is_some_and(|v| v == "1");
         let stdbuf = self.env.get("_STDBUF_O").map(|v| v.as_ref());
         builtins::Buffering::of_stdout(stdbuf, terminal)
+    }
+
+    /// Give one redirect to one reader. Options that use stdin for
+    /// patterns or share it with other operands still need buffered input.
+    fn reads_view(name: &str, args: &[String]) -> bool {
+        match name {
+            "tr" => true,
+            "rg" | "grep" | "sed" => {
+                stdin_demand::known_demand(name, args, true) != Some(StdinDemand::Nothing)
+                    && !args
+                        .iter()
+                        .any(|a| a == "-" || a == "-f-" || a == "--file=-")
+            }
+            "head" | "tail" | "wc" | "cat" | "cut" | "uniq" | "sort" => {
+                stdin_demand::follows_stdin(name, args)
+            }
+            _ => false,
+        }
     }
 
     /// Bundled filters that take their stdin with `Context::take_stdin`.
@@ -10213,6 +10234,11 @@ impl Interpreter {
                         &command.redirects
                     },
                     InputUse {
+                        segmented: !runs_commands
+                            && skip == 0
+                            && self.is_bundled(reader)
+                            && !crate::fs::args_name_std_stream(reader_args)
+                            && Self::reads_view(reader, reader_args),
                         demand: if name == "exec" {
                             StdinDemand::Nothing
                         } else {
@@ -10328,7 +10354,13 @@ impl Interpreter {
                     (slot, reader.to_string(), reader_args.to_vec())
                 });
 
+            if let Some(handle) = stdin_setup.reader {
+                self.builtin_stdin_owned = Some(builtins::OwnedStdin::File(Arc::new(
+                    std::sync::Mutex::new(Some(handle)),
+                )));
+            }
             let hands_over = !reads_pipe_itself
+                && self.builtin_stdin_owned.is_none()
                 && !runs_shell_code
                 && (!inherited || demand == StdinDemand::All)
                 && self.takes_stdin(reader, reader_args);

@@ -205,7 +205,7 @@ impl Builtin for Cut {
 
         let mut errors = OperandErrors::default();
         if files.is_empty() || files.iter().all(|f| f.as_str() == "-") {
-            if ctx.stdin_stream().is_some() {
+            if ctx.stdin_stream().is_some() || ctx.has_reader() {
                 let cut = super::cut_records(line_sep);
                 let printed = super::filter_live(&ctx, cut, |piece, out| {
                     process_input(piece, out);
@@ -229,6 +229,16 @@ impl Builtin for Cut {
                     continue;
                 }
 
+                if let Some(reader) =
+                    super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
+                {
+                    let mut input = super::InputChunks::file(reader)?;
+                    while let Some(piece) = input.records(line_sep).await? {
+                        process_input(&piece, &mut output);
+                        super::segments::check_output(&ctx, &output)?;
+                    }
+                    continue;
+                }
                 let data = match read_operand(&*ctx.fs, ctx.cwd, file, "cut").await {
                     Ok(t) => t,
                     Err(e) => {

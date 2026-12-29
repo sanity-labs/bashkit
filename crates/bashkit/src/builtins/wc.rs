@@ -132,8 +132,13 @@ impl Builtin for Wc {
 
         if files.is_empty() {
             // Read from stdin
-            if let Some(stdin) = ctx.stdin {
-                let counts = count_data(stdin.as_bytes(), &flags);
+            let streaming = ctx.has_reader() || ctx.stdin_stream().is_some();
+            if streaming || ctx.stdin.is_some() {
+                let counts = if streaming {
+                    count_chunks(super::InputChunks::stdin(&ctx)?, &flags).await?
+                } else {
+                    count_data(ctx.stdin_bytes().unwrap_or_default(), &flags)
+                };
                 // Real bash: no padding for single-value stdin, padded for multiple values
                 let width = if flags.active_count() > 1 { 7 } else { 1 };
                 output.push_str(&format_counts(&counts, &flags, None, width));
@@ -152,6 +157,22 @@ impl Builtin for Wc {
                 let meta = ctx.fs.stat(&path).await.ok();
                 let regular = meta.as_ref().is_some_and(|m| m.file_type.is_file());
                 let directory = meta.as_ref().is_some_and(|m| m.file_type.is_dir());
+                if *file == "-" && (ctx.has_reader() || ctx.stdin_stream().is_some()) {
+                    named.push(*file);
+                    counted.push((
+                        count_chunks(super::InputChunks::stdin(&ctx)?, &flags).await?,
+                        false,
+                    ));
+                    continue;
+                }
+                if let Some(reader) = super::segments::Reader::open(&ctx, &path).await? {
+                    named.push(*file);
+                    counted.push((
+                        count_chunks(super::InputChunks::file(reader)?, &flags).await?,
+                        regular,
+                    ));
+                    continue;
+                }
                 // Counting bytes/lines needs no decoded StreamData cache.
                 match ctx.fs.read_file(&path).await {
                     Ok(data) => {
@@ -203,6 +224,43 @@ impl Builtin for Wc {
 
         Ok(errors.finish(ExecResult::ok(output)))
     }
+}
+
+async fn count_chunks(mut input: super::InputChunks<'_>, flags: &WcFlags) -> Result<TextCounts> {
+    let mut counts = count_data(&[], flags);
+    let mut column = 0;
+    let mut cr = false;
+    let mut inside = false;
+    let mut invalid = false;
+    while let Some(chunk) = input.next(super::cut_utf8).await? {
+        counts.bytes += chunk.len();
+        if flags.lines {
+            counts.lines += chunk.iter().filter(|&&b| b == b'\n').count();
+        }
+        if !flags.words && !flags.max_line_length && !flags.chars {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&chunk);
+        invalid |= matches!(text, std::borrow::Cow::Owned(_));
+        for c in text.chars() {
+            counts.chars += 1;
+            let word = !c.is_whitespace();
+            counts.words += usize::from(!inside && word);
+            inside = word;
+            if c == '\n' {
+                counts.max_line_length = counts.max_line_length.max(column - usize::from(cr));
+                column = 0;
+            } else {
+                column += 1;
+            }
+            cr = c == '\r';
+        }
+    }
+    if invalid {
+        counts.chars = counts.bytes;
+    }
+    counts.max_line_length = counts.max_line_length.max(column);
+    Ok(counts)
 }
 
 struct TextCounts {

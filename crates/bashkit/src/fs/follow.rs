@@ -223,6 +223,10 @@ impl FileSystemExt for FollowFs {
 
 #[async_trait]
 impl FileSystem for FollowFs {
+    async fn open_read(&self, path: &Path) -> Result<Option<Box<dyn super::ReadHandle>>> {
+        retry_resolved!(self, followed, path, |p| self.inner.open_read(p).await)
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

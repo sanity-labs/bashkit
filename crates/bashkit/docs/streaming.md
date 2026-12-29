@@ -116,3 +116,66 @@ observers; use async byte sinks for live delivery.
 
 See the [public guide](https://bashkit.sh/docs/streaming/#capture-limits-and-flow-control)
 for capture limits, memory ownership, routing and operations that still buffer.
+
+## Seekable file inputs
+
+Custom filesystems can implement [`FileSystem::open_read`](crate::FileSystem::open_read)
+for regular files. Resolve permissions and select the file version once, then
+return a [`ReadHandle`](crate::ReadHandle) that keeps that version alive. A
+later rename or replacement must leave existing views readable. Return
+`Ok(None)` for paths that need the ordinary buffered interface. Return an
+error for a refused or failed open.
+
+For example, a backend with immutable, validated text can share an existing
+allocation with every reader.
+
+```rust
+use bashkit::{ReadHandle, Result, async_trait};
+use std::sync::Arc;
+
+struct Text(Arc<str>);
+
+#[async_trait]
+impl ReadHandle for Text {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn is_text(&self) -> bool {
+        // Only set this hint if the entire version is UTF-8 without NUL.
+        !self.0.as_bytes().contains(&0)
+    }
+
+    async fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if offset >= self.size() {
+            return Ok(0);
+        }
+        let rest = &self.0.as_bytes()[offset as usize..];
+        let n = dst.len().min(rest.len());
+        dst[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+}
+```
+
+For disk or remote storage, use a pinned file or object version and store
+the text classification when writing it. Compute neither the size nor the
+classification by scanning the file on open. A backend may return a short
+read. Zero bytes before the advertised end signal a failed read.
+
+- `tail -c 1 log` requests one byte. `tail -n 10 < log` reads backwards from
+  EOF in blocks of at most 64 KiB. A pipe has no random access, so
+  `cat log | tail` consumes the stream and keeps a rolling suffix.
+- On guaranteed text, ordinary `rg` and `grep` searches handle complete
+  records across block boundaries. Existence searches can finish early.
+  Keep a content search provider disabled for paths it cannot index completely.
+- `wc`, `cat`, `cut`, `uniq` and single-input non-editing `sed` can read
+  incrementally. Buffered output and individual records still need to fit
+  execution limits. Complex search modes such as multiline, context in `rg`,
+  decoding and compressed input, along with `sort`, `diff` and general
+  `jq` file inputs, can require the full input in memory.
+- Execution limits still apply to cumulative bytes, work, live storage,
+  time and output. A small suffix may fit when a full scan would exceed
+  the input allowance. Set independent backend limits for storage I/O.
+- Keep implementing `read_file` for other operations. Writes and append
+  remain separate. Both `>>` and `tee -a` delegate to `append_file`.

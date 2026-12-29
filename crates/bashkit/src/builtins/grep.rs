@@ -586,6 +586,13 @@ struct Shared<'a> {
     used: bool,
 }
 
+struct ContextLine {
+    index: usize,
+    offset: u64,
+    bytes: Vec<u8>,
+    _lease: Option<crate::limits::ExecutionBudgetLease>,
+}
+
 /// Per-input matching and output state, fed one record at a time. Mirrors
 /// GNU grep's `grep()`/`prtext()`/`prline()`.
 struct FileScan<'n> {
@@ -599,7 +606,7 @@ struct FileScan<'n> {
     /// Index of the line after the last one printed.
     lastout: Option<usize>,
     /// Unprinted lines kept for leading context: (index, offset, bytes).
-    before: VecDeque<(usize, u64, Vec<u8>)>,
+    before: VecDeque<ContextLine>,
     out_quiet: bool,
     out_quiet_0: bool,
     done_on_match: bool,
@@ -665,9 +672,15 @@ impl<'n> FileScan<'n> {
     }
 
     /// Feed one record (without its terminator).
-    fn feed(&mut self, sh: &mut Shared<'_>, record: &[u8], out: &mut Vec<u8>) {
+    fn feed(
+        &mut self,
+        sh: &mut Shared<'_>,
+        record: &[u8],
+        out: &mut Vec<u8>,
+        ctx: &Context<'_>,
+    ) -> Result<()> {
         if self.done {
-            return;
+            return Ok(());
         }
         let idx = self.line_no;
         let offset = self.byte_pos;
@@ -688,7 +701,7 @@ impl<'n> FileScan<'n> {
             if self.pending == 0 {
                 self.done = true;
             }
-            return;
+            return Ok(());
         }
 
         if self.is_selected(sh, &text) {
@@ -698,7 +711,7 @@ impl<'n> FileScan<'n> {
             }
             if self.done_on_match {
                 self.done = true;
-                return;
+                return Ok(());
             }
             if sh.opts.max_count.is_some_and(|m| self.nlines >= m) {
                 self.max_reached = true;
@@ -707,10 +720,10 @@ impl<'n> FileScan<'n> {
                     self.done = true;
                 }
             }
-            return;
+            return Ok(());
         }
         if self.out_quiet {
-            return;
+            return Ok(());
         }
         if self.pending > 0 {
             self.print_line(sh, idx, offset, record, &text, SEP_CONTEXT, out);
@@ -722,9 +735,20 @@ impl<'n> FileScan<'n> {
                 if self.before.len() == keep {
                     self.before.pop_front();
                 }
-                self.before.push_back((idx, offset, record.to_vec()));
+                let lease = ctx.lease_budget_bytes(
+                    record
+                        .len()
+                        .saturating_add(std::mem::size_of::<ContextLine>()),
+                )?;
+                self.before.push_back(ContextLine {
+                    index: idx,
+                    offset,
+                    bytes: record.to_vec(),
+                    _lease: lease,
+                });
             }
         }
+        Ok(())
     }
 
     /// Print a selected line with its leading context and arm trailing
@@ -738,7 +762,7 @@ impl<'n> FileScan<'n> {
         text: &str,
         out: &mut Vec<u8>,
     ) {
-        let first = self.before.front().map_or(idx, |b| b.0);
+        let first = self.before.front().map_or(idx, |b| b.index);
         if sh.opts.context_requested()
             && sh.used
             && self.lastout != Some(first)
@@ -747,10 +771,17 @@ impl<'n> FileScan<'n> {
             out.extend_from_slice(sep.as_bytes());
             out.push(b'\n');
         }
-        let before: Vec<(usize, u64, Vec<u8>)> = self.before.drain(..).collect();
-        for (bi, boff, bytes) in before {
-            let btext = String::from_utf8_lossy(&bytes).into_owned();
-            self.print_line(sh, bi, boff, &bytes, &btext, SEP_CONTEXT, out);
+        while let Some(line) = self.before.pop_front() {
+            let btext = String::from_utf8_lossy(&line.bytes);
+            self.print_line(
+                sh,
+                line.index,
+                line.offset,
+                &line.bytes,
+                &btext,
+                SEP_CONTEXT,
+                out,
+            );
             if self.out_quiet {
                 break;
             }
@@ -895,6 +926,7 @@ enum Source {
     Stdin(String),
     /// File contents, with the name to print.
     File(String, Vec<u8>),
+    Segmented(String, super::segments::Reader),
 }
 
 /// Feed one input through a [`FileScan`]. Output goes to `stream` as it is
@@ -913,6 +945,7 @@ async fn scan_input(
     let from_stdin = matches!(source, Source::Stdin(_));
     let (name, mut input, whole_binary) = match source {
         Source::Stdin(name) => (name, super::InputChunks::stdin(ctx)?, false),
+        Source::Segmented(name, reader) => (name, super::InputChunks::file(reader)?, false),
         Source::File(name, bytes) => {
             let nul = bytes.contains(&0);
             (name, super::InputChunks::bytes(ctx, bytes)?, nul)
@@ -923,7 +956,7 @@ async fn scan_input(
         scan.set_binary(opts);
     }
     while !scan.done {
-        let Some(piece) = input.next(super::cut_records(term)).await? else {
+        let Some(piece) = input.records(term).await? else {
             break;
         };
         ctx.consume_budget_work(1)?;
@@ -936,7 +969,10 @@ async fn scan_input(
             }
             let record = record.strip_suffix(&[term]).unwrap_or(record);
             let mark = out.len();
-            scan.feed(sh, record, out);
+            scan.feed(sh, record, out, ctx)?;
+            if input.file.is_some() {
+                super::segments::check_output(ctx, out)?;
+            }
             if sh.matcher.gave_up() {
                 // GNU grep stops here with status 2: this line is neither
                 // selected nor rejected.
@@ -1331,6 +1367,38 @@ async fn scan_file(
     ctx.consume_budget_work(1)?;
     if sh.matcher.gave_up() {
         return Ok((0, false));
+    }
+    match super::segments::Reader::open(ctx, path).await {
+        Ok(Some(reader)) => {
+            if reader.text() {
+                return scan_input(
+                    ctx,
+                    sh,
+                    Source::Segmented(name.to_string(), reader),
+                    out,
+                    errors,
+                    stream,
+                )
+                .await;
+            }
+            // The last block can change grep's binary policy for the first.
+            let (bytes, _lease) = reader.collect().await?.into_parts();
+            return scan_input(
+                ctx,
+                sh,
+                Source::File(name.to_string(), bytes),
+                out,
+                errors,
+                stream,
+            )
+            .await;
+        }
+        Err(e @ (crate::Error::ResourceLimit(_) | crate::Error::Cancelled)) => return Err(e),
+        Err(e) => {
+            read_error(sh.opts, name, &e, errors, read_failed);
+            return Ok((0, false));
+        }
+        Ok(None) => {}
     }
     // A recursive walk already has the size from the directory listing; a
     // `stat` per file would double the round trips on remote backends.

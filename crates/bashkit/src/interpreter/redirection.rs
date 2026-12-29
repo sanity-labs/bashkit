@@ -59,6 +59,7 @@ fn redirect_target_may_split(redirect: &Redirect) -> bool {
 /// Result of input-redirection processing. `stdin` holds the live-bytes lease
 /// of its buffers, so what gives up the one gives back the other (#3257).
 pub(crate) struct StdinSetup {
+    pub reader: Option<Box<dyn crate::ReadHandle>>,
     pub stdin: Option<crate::StreamData>,
     /// Stdin is a `< DEVICE` redirect of an endless device read in full
     /// (bounded buffer): a streaming reader may take it as a live stream
@@ -505,6 +506,7 @@ impl Interpreter {
                 )
         });
         let mut endless = None;
+        let mut reader = None;
         for (index, redirect) in redirects.iter().enumerate() {
             // Fd N >= 1 for an input-side redirect (`3<f`, `4<<<w`, `5<>f`):
             // only opened here, to report what cannot be. Where a command
@@ -584,6 +586,39 @@ impl Interpreter {
                             endless =
                                 crate::fs::EndlessDevice::open(&*self.fs, &self.cwd, &target_path)
                                     .await;
+                        }
+                        // Only the final ordinary redirect can be handed to
+                        // one builtin. Shared descriptors keep their cursor.
+                        if (input.segmented || input.demand == StdinDemand::All)
+                            && high_fd.is_none()
+                            && last_stdin == Some(index)
+                            && endless.is_none()
+                            && redirect.kind == RedirectKind::Input
+                        {
+                            match self.execution_budget.run(self.fs.open_read(&path)).await? {
+                                Ok(Some(handle)) => {
+                                    if input.segmented {
+                                        reader = Some(handle);
+                                        stdin = Some(crate::StreamData::new());
+                                    } else {
+                                        let cursor = crate::builtins::segments::Reader::new(
+                                            handle,
+                                            Some(self.execution_budget.clone()),
+                                        );
+                                        stdin = Some(cursor.stream().await?);
+                                    }
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(
+                                    e @ (crate::Error::ResourceLimit(_) | crate::Error::Cancelled),
+                                ) => return Err(e),
+                                Err(e) => {
+                                    return Err(crate::Error::CommandFailure(
+                                        self.redirect_error(&target_path, &io_error_reason(&e)),
+                                    ));
+                                }
+                            }
                         }
                         match Box::pin(self.read_input_stream(&path, false)).await {
                             Ok(content) => {
@@ -672,6 +707,7 @@ impl Interpreter {
         }
 
         Ok(StdinSetup {
+            reader,
             stdin,
             endless,
             // Unless a later redirect set stdin (`<&3 <f`).

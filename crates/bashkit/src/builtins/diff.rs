@@ -52,7 +52,7 @@ fn compute_diff<'a>(lines1: &'a [String], lines2: &'a [String]) -> Vec<DiffLine<
     let n = lines2.len();
 
     // Cap at reasonable size to prevent DoS
-    if m * n > 10_000_000 {
+    if m.saturating_mul(n) > 10_000_000 {
         // Fall back to simple diff for very large files
         return simple_diff(lines1, lines2);
     }
@@ -347,14 +347,26 @@ impl Builtin for Diff {
         }
 
         let mut errors = super::OperandErrors::default();
+        let mut storage = Vec::new();
+        let mut retain = |text: &str| -> Result<Vec<String>> {
+            let bytes =
+                text.len()
+                    .saturating_add(text.lines().count().saturating_mul(
+                        std::mem::size_of::<String>() + std::mem::size_of::<DiffLine>(),
+                    ));
+            storage.push(ctx.lease_budget_bytes(bytes)?);
+            Ok(text.lines().map(str::to_owned).collect())
+        };
         // Read file1
         let lines1: Vec<String> = if files[0] == "-" {
-            ctx.stdin
-                .map(|s| s.lines().map(|l| l.to_string()).collect())
-                .unwrap_or_default()
+            retain(ctx.stdin.map_or("", |s| &**s))?
+        } else if let Some(reader) =
+            super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[0])).await?
+        {
+            retain(&reader.stream().await?)?
         } else {
             match read_operand(&*ctx.fs, ctx.cwd, &files[0], "diff").await {
-                Ok(text) => text.to_string().lines().map(|l| l.to_string()).collect(),
+                Ok(text) => retain(&text)?,
                 // Both operands are reported; trouble is status 2.
                 Err(e) => {
                     errors.add(ExecResult::err(e.stderr.to_string(), 2));
@@ -365,12 +377,14 @@ impl Builtin for Diff {
 
         // Read file2
         let lines2: Vec<String> = if files[1] == "-" {
-            ctx.stdin
-                .map(|s| s.lines().map(|l| l.to_string()).collect())
-                .unwrap_or_default()
+            retain(ctx.stdin.map_or("", |s| &**s))?
+        } else if let Some(reader) =
+            super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[1])).await?
+        {
+            retain(&reader.stream().await?)?
         } else {
             match read_operand(&*ctx.fs, ctx.cwd, &files[1], "diff").await {
-                Ok(text) => text.to_string().lines().map(|l| l.to_string()).collect(),
+                Ok(text) => retain(&text)?,
                 // Both operands are reported; trouble is status 2.
                 Err(e) => {
                     errors.add(ExecResult::err(e.stderr.to_string(), 2));
@@ -393,6 +407,15 @@ impl Builtin for Diff {
             ));
         }
 
+        let rows = lines1.len() + 1;
+        let columns = lines2.len() + 1;
+        let _table = if lines1.len().saturating_mul(lines2.len()) <= 10_000_000 {
+            ctx.lease_budget_bytes(
+                rows.saturating_mul(std::mem::size_of::<Vec<u32>>() + columns * 4),
+            )?
+        } else {
+            None
+        };
         let diff = compute_diff(&lines1, &lines2);
 
         let output = if opts.unified {

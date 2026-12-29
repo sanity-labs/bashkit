@@ -553,7 +553,7 @@ pub use fs::{
     DirEntry, DirListing, FileSystem, FileSystemExt, FileType, FsBackend, FsLimitExceeded,
     FsLimits, FsUsage, InMemoryFs, LazyDirEntry, LazyEntryKind, LazyFileContent, LazyFs,
     LazyLoader, LazyProvider, Metadata, MountableFs, NamespaceAccess, NamespaceFs,
-    NamespaceFsBuilder, OverlayFs, PosixFs, ReadCharge, ReadOnlyFs, SearchCapabilities,
+    NamespaceFsBuilder, OverlayFs, PosixFs, ReadCharge, ReadHandle, ReadOnlyFs, SearchCapabilities,
     SearchCapable, SearchMatch, SearchProvider, SearchQuery, SearchResults, VfsEntry, VfsEntryKind,
     VfsSnapshot, WalkOptions, normalize_path, verify_filesystem_requirements, vfs_join,
     walk_with_read_dir,

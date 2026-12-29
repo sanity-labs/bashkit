@@ -71,13 +71,41 @@ impl Builtin for Cat {
             squeeze,
             ..Display::default()
         };
+        // Render complete records when a single source is seekable. A
+        // missing final LF can join two operands, so keep that case together.
+        if !plain && files.len() == 1 {
+            let reader = if files[0] == "-" {
+                ctx.take_reader()
+            } else {
+                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[0]))
+                    .await?
+            };
+            if let Some(reader) = reader {
+                let mut input = super::InputChunks::file(reader)?;
+                let mut output = crate::limits::BudgetedBytes::new(
+                    ctx.shell.as_ref().map(|s| s.execution_budget),
+                )?;
+                let stream = ctx.stdout_stream();
+                while let Some(piece) = input.records(b'\n').await? {
+                    let rendered = display.render(&piece);
+                    if let Some(stream) = &stream {
+                        if !stream.write(&rendered).await? {
+                            return Ok(super::broken_pipe());
+                        }
+                    } else {
+                        output.try_extend_from_slice(&rendered)?;
+                    }
+                }
+                return Ok(ExecResult::ok_bytes(output.into_parts().0));
+            }
+        }
         // `producer | cat -n` shows each line as it comes.
         if files.iter().all(|f| f == "-")
             && ctx.stdin_stream().is_some()
             && let Some(stream) = ctx.stdout_stream()
         {
             let mut input = super::InputChunks::stdin(&ctx)?;
-            while let Some(piece) = input.next(super::cut_records(b'\n')).await? {
+            while let Some(piece) = input.records(b'\n').await? {
                 ctx.consume_budget_work(1)?;
                 if !stream.write(&display.render(&piece)).await? {
                     return Ok(ExecResult::with_code(String::new(), 141));
@@ -105,6 +133,15 @@ impl Builtin for Cat {
                         raw.try_extend_from_slice(stdin.as_bytes())?;
                     }
                 }
+                if let Some(mut reader) = ctx.take_reader() {
+                    while reader.pos < reader.size {
+                        append(
+                            &mut raw,
+                            &mut head,
+                            reader.next(super::segments::BLOCK).await?,
+                        )?;
+                    }
+                }
                 if let Some(input) = ctx.stdin_stream() {
                     loop {
                         let chunk = input.read().await?;
@@ -120,6 +157,18 @@ impl Builtin for Cat {
                 } else {
                     vfs_join(ctx.cwd, file).to_string_lossy().into_owned()
                 };
+                if let Some(mut reader) =
+                    super::segments::Reader::open(&ctx, Path::new(&path)).await?
+                {
+                    while reader.pos < reader.size {
+                        append(
+                            &mut raw,
+                            &mut head,
+                            reader.next(super::segments::BLOCK).await?,
+                        )?;
+                    }
+                    continue;
+                }
                 match ctx.fs.read_file(Path::new(&path)).await {
                     Ok(bytes) => append(&mut raw, &mut head, &bytes)?,
                     // GNU cat reports the operand and goes on with the rest.
@@ -194,6 +243,11 @@ async fn stream_plain(
                 }
                 _ => true,
             };
+            if let Some(mut reader) = ctx.take_reader() {
+                while ok && reader.pos < reader.size {
+                    ok = send(ctx, stream, reader.next(super::segments::BLOCK).await?).await?;
+                }
+            }
             if let Some(input) = ctx.stdin_stream() {
                 while ok {
                     let chunk = input.read().await?;
@@ -226,6 +280,14 @@ async fn stream_plain(
                 }
                 stderr.push_str(&crate::fs::EndlessDevice::limit_message("cat", file));
                 code = 1;
+                continue;
+            }
+            if let Some(mut reader) = super::segments::Reader::open(ctx, Path::new(&path)).await? {
+                while reader.pos < reader.size {
+                    if !send(ctx, stream, reader.next(super::segments::BLOCK).await?).await? {
+                        return Ok(ExecResult::err(stderr, 141));
+                    }
+                }
                 continue;
             }
             match ctx.fs.read_file(Path::new(&path)).await {

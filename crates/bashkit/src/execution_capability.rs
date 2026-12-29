@@ -407,8 +407,45 @@ impl crate::FileSystemExt for ExecutionFileSystem {
     }
 }
 
+struct ScopedRead {
+    inner: Box<dyn crate::ReadHandle>,
+    scope: Arc<ExecutionScope>,
+    size: u64,
+    text: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::ReadHandle for ScopedRead {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn is_text(&self) -> bool {
+        self.text
+    }
+    async fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> crate::Result<usize> {
+        self.scope
+            .run(self.inner.read_at(offset, dst))
+            .await
+            .map_err(|_| ExecutionFileSystem::revoked())?
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::FileSystem for ExecutionFileSystem {
+    async fn open_read(
+        &self,
+        path: &std::path::Path,
+    ) -> crate::Result<Option<Box<dyn crate::ReadHandle>>> {
+        Ok(self.run(self.inner.open_read(path)).await??.map(|inner| {
+            Box::new(ScopedRead {
+                size: inner.size(),
+                text: inner.is_text(),
+                inner,
+                scope: self.scope.clone(),
+            }) as Box<dyn crate::ReadHandle>
+        }))
+    }
+
     async fn read_file(&self, path: &std::path::Path) -> crate::Result<Vec<u8>> {
         self.run(self.inner.read_file(path)).await?
     }

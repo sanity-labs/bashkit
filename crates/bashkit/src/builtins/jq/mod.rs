@@ -624,6 +624,7 @@ async fn run_jq(ctx: Context<'_>, parsed: JqArgs<'_>, clock: Date) -> Result<Exe
     let mut stderr_out = String::new();
     let mut input_failed = false;
     let stdin;
+    let mut retained = Vec::new();
     let mut sources: Vec<(Option<&str>, std::borrow::Cow<'_, str>)> = Vec::new();
     if parsed.file_args.is_empty() {
         // `-n` leaves stdin alone unless the filter asks for it.
@@ -634,6 +635,14 @@ async fn run_jq(ctx: Context<'_>, parsed: JqArgs<'_>, clock: Date) -> Result<Exe
     } else {
         for file_arg in &parsed.file_args {
             let path = resolve_path(ctx.cwd, file_arg);
+            if let Some(reader) = super::segments::Reader::open(&ctx, &path).await? {
+                let (bytes, lease) = reader.collect().await?.into_parts();
+                let text = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                retained.push(lease);
+                sources.push((Some(*file_arg), text.into()));
+                continue;
+            }
             match ctx.fs.read_file(&path).await {
                 Ok(bytes) => {
                     let text = String::from_utf8(bytes)

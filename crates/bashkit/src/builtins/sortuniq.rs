@@ -974,10 +974,20 @@ impl Builtin for Sort {
         }
         let sep = if zero_terminated { b'\0' } else { b'\n' };
 
+        let mut segmented = ctx.has_reader();
         let mut texts: Vec<crate::StreamData> = Vec::new();
         for file in &files {
             let text = if file == "-" {
-                ctx.stdin.cloned().unwrap_or_default()
+                if let Some(reader) = ctx.take_reader() {
+                    reader.stream().await?
+                } else {
+                    ctx.stdin.cloned().unwrap_or_default()
+                }
+            } else if let Some(reader) =
+                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
+            {
+                segmented = true;
+                reader.stream().await?
             } else {
                 match read_operand(&*ctx.fs, ctx.cwd, file, "sort").await {
                     Ok(t) => t,
@@ -998,6 +1008,19 @@ impl Builtin for Sort {
             };
             texts.push(text);
         }
+        // The input, record index, sorted references and output coexist.
+        let _workspace = if segmented {
+            let mut workspace = 0usize;
+            for text in &texts {
+                let entries = text.as_bytes().iter().filter(|&&b| b == sep).count() + 1;
+                workspace = workspace
+                    .saturating_add(text.len() + 1)
+                    .saturating_add(entries.saturating_mul(3 * std::mem::size_of::<&[u8]>()));
+            }
+            ctx.lease_budget_bytes(workspace)?
+        } else {
+            None
+        };
         let streams: Vec<Vec<&[u8]>> = texts
             .iter()
             .map(|text| records(text.as_bytes(), sep).collect())
@@ -1378,7 +1401,7 @@ impl Builtin for Uniq {
             n: 0,
         };
         let mut output: Vec<u8> = Vec::new();
-        if ctx.stdin_stream().is_some() {
+        if ctx.stdin_stream().is_some() || ctx.has_reader() {
             let printed = super::filter_live(&ctx, super::cut_records(sep), |piece, out| {
                 records(piece, sep).for_each(|line| groups.line(line, out));
                 true
@@ -1390,14 +1413,26 @@ impl Builtin for Uniq {
             groups.end(&mut output);
             return Ok(ExecResult::ok_bytes(output));
         }
-        let text = match files.first().map(String::as_str) {
-            None | Some("-") => ctx.stdin.cloned().unwrap_or_default(),
-            Some(file) => match read_operand(&*ctx.fs, ctx.cwd, file, "uniq").await {
-                Ok(text) => text,
-                Err(e) => return Ok(*e),
-            },
-        };
-        records(text.as_bytes(), sep).for_each(|line| groups.line(line, &mut output));
+        if let Some(file) = files.first()
+            && file != "-"
+            && let Some(reader) =
+                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
+        {
+            let mut input = super::InputChunks::file(reader)?;
+            while let Some(piece) = input.records(sep).await? {
+                records(&piece, sep).for_each(|line| groups.line(line, &mut output));
+                super::segments::check_output(&ctx, &output)?;
+            }
+        } else {
+            let text = match files.first().map(String::as_str) {
+                None | Some("-") => ctx.stdin.cloned().unwrap_or_default(),
+                Some(file) => match read_operand(&*ctx.fs, ctx.cwd, file, "uniq").await {
+                    Ok(text) => text,
+                    Err(e) => return Ok(*e),
+                },
+            };
+            records(text.as_bytes(), sep).for_each(|line| groups.line(line, &mut output));
+        }
         groups.end(&mut output);
 
         if let Some(out) = files.get(1) {

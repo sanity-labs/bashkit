@@ -314,7 +314,7 @@ impl Builtin for Sed {
         let only_stdin = opts.files.iter().all(|f| f == "-") && opts.in_place.is_none();
         let mut stdin = ctx.take_stdin();
         // Read to the end where stdin is one of several inputs.
-        let mut live = ctx.stdin_stream().is_some();
+        let mut live = ctx.stdin_stream().is_some() || ctx.has_reader();
         let mut _collected = None;
         macro_rules! whole_stdin {
             () => {
@@ -473,6 +473,22 @@ impl Builtin for Sed {
                 }
             } else {
                 let path = resolve(ctx.cwd, name);
+                if names.len() == 1
+                    && opts.in_place.is_none()
+                    && let Some(reader) = super::segments::Reader::open(&ctx, &path).await?
+                {
+                    feed = Some(Feed {
+                        input: InputChunks::file(reader)?,
+                        out: ctx
+                            .stdout_stream()
+                            .map(|out| out.unbuffered(opts.unbuffered)),
+                        cwd: ctx.cwd.as_path(),
+                        replaced: false,
+                        broken: false,
+                        failed: None,
+                    });
+                    break;
+                }
                 match ctx.fs.read_file(&path).await {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(text) => text,

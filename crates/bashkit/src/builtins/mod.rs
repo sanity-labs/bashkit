@@ -114,6 +114,7 @@ mod retry;
 mod rg;
 pub(crate) mod search_common;
 mod sed;
+pub(crate) mod segments;
 mod semver;
 mod seq;
 mod shellenv;
@@ -1336,19 +1337,25 @@ impl std::ops::Deref for CollectedInput {
 /// The input of a command that has it to itself. Whatever is in here when the
 /// command ends stays for the next reader.
 #[derive(Clone)]
-pub(crate) struct OwnedStdin(std::sync::Arc<std::sync::Mutex<Option<crate::StreamData>>>);
+pub(crate) enum OwnedStdin {
+    Bytes(std::sync::Arc<std::sync::Mutex<Option<crate::StreamData>>>),
+    File(std::sync::Arc<std::sync::Mutex<Option<Box<dyn crate::ReadHandle>>>>),
+}
 
 impl OwnedStdin {
     pub(crate) fn new(input: crate::StreamData) -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(input))))
+        Self::Bytes(std::sync::Arc::new(std::sync::Mutex::new(Some(input))))
     }
 
     pub(crate) fn take(&self) -> Option<crate::StreamData> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let Self::Bytes(data) = self else { return None };
+        data.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn put(&self, rest: crate::StreamData) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(rest);
+        if let Self::Bytes(data) = self {
+            *data.lock().unwrap_or_else(|e| e.into_inner()) = Some(rest);
+        }
     }
 }
 
@@ -1362,6 +1369,7 @@ pub(crate) const STREAM_CHUNK_BYTES: usize = 4 * 1024;
 /// [`STREAM_CHUNK_BYTES`] unless one record is longer; the tail comes at
 /// end of input.
 pub(crate) struct InputChunks<'c> {
+    file: Option<segments::Reader>,
     buf: crate::limits::BudgetedBytes,
     pos: usize,
     buffered: Option<std::borrow::Cow<'c, [u8]>>,
@@ -1384,6 +1392,7 @@ impl<'c> InputChunks<'c> {
             owned: ctx.take_owned_stdin().unwrap_or_default().into(),
             budget,
             input: ctx.stdin_stream(),
+            file: ctx.take_reader(),
             eof: false,
         })
     }
@@ -1401,6 +1410,7 @@ impl<'c> InputChunks<'c> {
             owned: input.owned,
             budget: input.budget,
             input: input.input,
+            file: input.file,
             eof: input.eof,
         })
     }
@@ -1417,19 +1427,53 @@ impl<'c> InputChunks<'c> {
             budget,
             input: None,
             eof: false,
+            file: None,
+        })
+    }
+
+    fn file(reader: segments::Reader) -> Result<Self> {
+        let budget = reader.budget.clone();
+        Ok(Self {
+            buf: crate::limits::BudgetedBytes::new(budget.as_ref())?,
+            pos: 0,
+            buffered: None,
+            buffered_pos: 0,
+            owned: Default::default(),
+            budget,
+            input: None,
+            eof: false,
+            file: Some(reader),
         })
     }
 
     /// Whether more input may come later, from a streaming stdin pipe.
     pub(crate) fn is_live(&self) -> bool {
-        self.input.is_some()
+        self.input.is_some() || self.file.is_some()
+    }
+
+    /// Remember how far we have searched while waiting for a delimiter.
+    /// A backend may provide as little as one byte per successful read.
+    async fn records(&mut self, term: u8) -> Result<Option<crate::limits::BudgetedBytes>> {
+        let mut scanned = 0;
+        self.next(|bytes| {
+            if bytes.len() <= scanned {
+                return 0;
+            }
+            let len = cut_records(term)(&bytes[scanned..]);
+            if len > 0 {
+                return scanned + len;
+            }
+            scanned = bytes.len();
+            0
+        })
+        .await
     }
 
     /// Next piece, or `None` at end of input. `cut(data)` returns how many
     /// leading bytes of `data` can be handled now (0 for "need more").
     pub(crate) async fn next(
         &mut self,
-        cut: impl Fn(&[u8]) -> usize,
+        mut cut: impl FnMut(&[u8]) -> usize,
     ) -> Result<Option<crate::limits::BudgetedBytes>> {
         loop {
             let rest = &self.buf[self.pos..];
@@ -1475,6 +1519,15 @@ impl<'c> InputChunks<'c> {
                 self.buf.try_extend_from_slice(&piece)?;
                 continue;
             }
+            if let Some(reader) = &mut self.file {
+                let block = reader.next(segments::BLOCK).await?;
+                if block.is_empty() {
+                    self.eof = true;
+                } else {
+                    self.buf.try_extend_from_slice(block)?;
+                }
+                continue;
+            }
             let more = match &self.input {
                 Some(input) => input.read().await?,
                 None => Vec::new(),
@@ -1503,6 +1556,9 @@ pub(crate) async fn filter_live(
     let mut output = Vec::new();
     while let Some(piece) = input.next(&cut).await? {
         let more = step(&piece, &mut output);
+        if input.file.is_some() {
+            segments::check_output(ctx, &output)?;
+        }
         if let Some(out) = &out
             && !output.is_empty()
         {
@@ -1933,6 +1989,25 @@ impl<'a> Context<'a> {
         })
     }
 
+    fn take_reader(&self) -> Option<segments::Reader> {
+        let shell = self.shell.as_ref()?;
+        let OwnedStdin::File(file) = shell.stdin_owned.as_ref()? else {
+            return None;
+        };
+        let handle = file.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(segments::Reader::new(
+            handle,
+            Some(shell.execution_budget.clone()),
+        ))
+    }
+
+    fn has_reader(&self) -> bool {
+        matches!(
+            self.shell.as_ref().and_then(|s| s.stdin_owned.as_ref()),
+            Some(OwnedStdin::File(_))
+        )
+    }
+
     fn take_owned_stdin(&self) -> Option<crate::StreamData> {
         self.shell.as_ref()?.stdin_owned.as_ref()?.take()
     }
@@ -1961,6 +2036,9 @@ impl<'a> Context<'a> {
                 data,
                 _storage: [None, None],
             });
+        }
+        if let Some(reader) = self.take_reader() {
+            return self.collected_input(reader.collect().await?);
         }
         if self.stdin_stream().is_none() {
             // Shared, not copied: the shell keeps it admitted meanwhile.
