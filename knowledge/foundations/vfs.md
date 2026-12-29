@@ -59,6 +59,18 @@ Do you need a custom filesystem?
 | `FsBackend` + `PosixFs` | Raw storage only | Automatic | Databases, cloud, key-value stores |
 | `FileSystem` directly | Everything | Manual | Complex caching, custom semantics |
 
+### Optional seekable reads
+
+`FileSystem::open_read` may return a version-pinned `ReadHandle`. Only
+`Ok(None)` selects buffered I/O. Every successful read advances within the
+same view, even if another command replaces the path. The backend supplies
+the size and may assert UTF-8 without NUL. A wrapper that cannot preserve
+the underlying read semantics should decline. Mounts validate paths and
+rebase them, synthetic descriptors keep their special behavior and the
+execution wrapper revokes reads on completion. Writes use the existing
+interfaces. See the [streaming guide](../../crates/bashkit/docs/streaming.md#seekable-file-inputs)
+and [shell tests](../../crates/bashkit/tests/integration/segmented_reads.rs).
+
 ### Implementations
 
 #### InMemoryFs

@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 
+* Added [optional seekable file views](foundations/vfs.md#optional-seekable-reads), [bulk command support](foundations/builtins.md#seekable-inputs) and tests for large offsets, short reads, bounded search and independent append delegation.
 * **Threat**: TM-INT-001 hardened. `find -D` without a value panicked. Running it was caught, but since #3292 `analyze()` calls find's parser, so the panic reached the host. Found by the nightly `analyze_fuzz`; the test written for it found the same in `env -é`, which analysis has read since before 0.25.0. Both report the bad option now, `analyze()` turns any panic of a parser into an error, and a generated test ends every option of every such command early. See [Threat Model](security/threat-model.md).
 
 ## 2026-12-28

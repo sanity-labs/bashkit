@@ -39,6 +39,17 @@ All external-style builtins support `--help` and `--version` flags via the
 flags `-h`/`-V` have different meanings in many tools). Tools where `-h`/`-V`
 genuinely mean help/version handle them directly in `execute()`.
 
+### Seekable inputs
+
+[Optional VFS handles](vfs.md#optional-seekable-reads) feed `InputChunks`
+and direct byte reads. Charge actual bytes and work at the cursor, including
+rereads. Keep the script, argument and downstream consumer charges. An
+ordinary `rg` search on known text uses a partial record and absolute line
+and byte positions. Indexed search retains paths until every root accepts
+the query and searches one candidate at a time. Unknown binary status and
+global options can require bounded collection. `tail` can seek only on
+a file or direct redirection. A pipe needs the full scan for a final suffix.
+
 ### Large-file counting
 
 `wc` counts only the requested statistics. Byte counts use the borrowed buffer

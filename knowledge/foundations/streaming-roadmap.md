@@ -44,6 +44,14 @@ brush-web's inspected Bashkit revision is
 `491c3281f668b76d64b15210b8f5d7bf97244be0`; do not assume its findings describe
 every later revision unchanged.
 
+## Seekable file operands
+
+The [VFS read handle](vfs.md#optional-seekable-reads) is independent of the
+live command boundary. A direct file redirect to a compatible bundled
+filter can transfer the handle once. Shared descriptors and algorithms
+that need global access retain buffered semantics. See
+[seekable inputs](builtins.md#seekable-inputs) for command coverage.
+
 ## Implemented command boundary
 
 Buffered `Bash::exec` returns no partial capture on a typed runtime error.
