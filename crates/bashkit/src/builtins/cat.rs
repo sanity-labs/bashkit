@@ -6,6 +6,7 @@
 //! against the bashkit VFS.
 
 use super::clap_cache::cached_command;
+use super::segments::{Operand, operand_reason};
 use async_trait::async_trait;
 use std::ffi::OsString;
 use std::path::Path;
@@ -77,8 +78,16 @@ impl Builtin for Cat {
             let reader = if files[0] == "-" {
                 ctx.take_reader()
             } else {
-                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[0]))
-                    .await?
+                let file = &files[0];
+                match super::segments::Reader::open(&ctx, &vfs_join(ctx.cwd, file)).await {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        return Ok(ExecResult::err(
+                            format!("cat: {file}: {}\n", operand_reason(e)?),
+                            1,
+                        ));
+                    }
+                }
             };
             if let Some(reader) = reader {
                 let mut input = super::InputChunks::file(reader)?;
@@ -157,25 +166,21 @@ impl Builtin for Cat {
                 } else {
                     vfs_join(ctx.cwd, file).to_string_lossy().into_owned()
                 };
-                if let Some(mut reader) =
-                    super::segments::Reader::open(&ctx, Path::new(&path)).await?
-                {
-                    while reader.pos < reader.size {
-                        append(
-                            &mut raw,
-                            &mut head,
-                            reader.next(super::segments::BLOCK).await?,
-                        )?;
+                let result: Result<()> = async {
+                    match Operand::open(&ctx, Path::new(&path)).await? {
+                        Operand::Seekable(mut reader) => {
+                            while reader.pos < reader.size {
+                                let chunk = reader.next(super::segments::BLOCK).await?;
+                                append(&mut raw, &mut head, chunk)?;
+                            }
+                            Ok(())
+                        }
+                        Operand::Buffered(bytes) => append(&mut raw, &mut head, &bytes),
                     }
-                    continue;
                 }
-                match ctx.fs.read_file(Path::new(&path)).await {
-                    Ok(bytes) => append(&mut raw, &mut head, &bytes)?,
-                    // GNU cat reports the operand and goes on with the rest.
-                    Err(e) => {
-                        let reason = crate::error::io_error_reason(&e);
-                        stderr.push_str(&format!("cat: {file}: {reason}\n"));
-                    }
+                .await;
+                if let Err(e) = result {
+                    stderr.push_str(&format!("cat: {file}: {}\n", operand_reason(e)?));
                 }
             }
         }
@@ -282,19 +287,25 @@ async fn stream_plain(
                 code = 1;
                 continue;
             }
-            if let Some(mut reader) = super::segments::Reader::open(ctx, Path::new(&path)).await? {
-                while reader.pos < reader.size {
-                    if !send(ctx, stream, reader.next(super::segments::BLOCK).await?).await? {
-                        return Ok(ExecResult::err(stderr, 141));
+            let result: Result<bool> = async {
+                match Operand::open(ctx, Path::new(&path)).await? {
+                    Operand::Seekable(mut reader) => {
+                        while reader.pos < reader.size {
+                            let chunk = reader.next(super::segments::BLOCK).await?;
+                            if !send(ctx, stream, chunk).await? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
                     }
+                    Operand::Buffered(bytes) => send(ctx, stream, &bytes).await,
                 }
-                continue;
             }
-            match ctx.fs.read_file(Path::new(&path)).await {
-                Ok(bytes) => send(ctx, stream, &bytes).await?,
+            .await;
+            match result {
+                Ok(sent) => sent,
                 Err(e) => {
-                    let reason = crate::error::io_error_reason(&e);
-                    stderr.push_str(&format!("cat: {file}: {reason}\n"));
+                    stderr.push_str(&format!("cat: {file}: {}\n", operand_reason(e)?));
                     code = 1;
                     true
                 }

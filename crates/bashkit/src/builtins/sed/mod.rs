@@ -473,24 +473,30 @@ impl Builtin for Sed {
                 }
             } else {
                 let path = resolve(ctx.cwd, name);
-                if names.len() == 1
-                    && opts.in_place.is_none()
-                    && let Some(reader) = super::segments::Reader::open(&ctx, &path).await?
-                {
-                    feed = Some(Feed {
-                        input: InputChunks::file(reader)?,
-                        out: ctx
-                            .stdout_stream()
-                            .map(|out| out.unbuffered(opts.unbuffered)),
-                        cwd: ctx.cwd.as_path(),
-                        replaced: false,
-                        broken: false,
-                        failed: None,
-                    });
-                    break;
-                }
-                match ctx.fs.read_file(&path).await {
-                    Ok(bytes) => match String::from_utf8(bytes) {
+                let input = if names.len() == 1 && opts.in_place.is_none() {
+                    super::segments::Operand::open(&ctx, &path).await
+                } else {
+                    ctx.fs
+                        .read_file(&path)
+                        .await
+                        .map(super::segments::Operand::Buffered)
+                };
+                match input {
+                    Ok(super::segments::Operand::Seekable(reader)) => {
+                        feed = Some(Feed {
+                            input: InputChunks::file(reader)?,
+                            out: ctx
+                                .stdout_stream()
+                                .map(|out| out.unbuffered(opts.unbuffered)),
+                            cwd: ctx.cwd.as_path(),
+                            replaced: false,
+                            broken: false,
+                            failed: None,
+                        });
+                        break;
+                    }
+                    Ok(super::segments::Operand::Buffered(bytes)) => match String::from_utf8(bytes)
+                    {
                         Ok(text) => text,
                         Err(e) => {
                             if opts.in_place.is_some() {
@@ -506,7 +512,7 @@ impl Builtin for Sed {
                         }
                     },
                     Err(e) => {
-                        let reason = crate::error::io_error_reason(&e);
+                        let reason = super::segments::operand_reason(e)?;
                         // GNU sed opens a directory but fails reading it:
                         // a fatal "read error" (status 4) that ends the run
                         // after the files before it.

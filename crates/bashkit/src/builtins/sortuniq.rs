@@ -8,12 +8,13 @@
 //! characters (not bytes) so keys never split a multibyte character. Lines
 //! are bytes throughout, so non-UTF-8 input is kept (see `byte_text`).
 
+use super::segments::{Operand, operand_reason};
 use std::cmp::Ordering;
 
 use async_trait::async_trait;
 
 use super::byte_text::{advance_units, find, records, to_lowercase};
-use super::{Builtin, Context, read_operand};
+use super::{Builtin, Context};
 use crate::error::Result;
 use crate::fs::vfs_join;
 use crate::interpreter::ExecResult;
@@ -983,26 +984,25 @@ impl Builtin for Sort {
                 } else {
                     ctx.stdin.cloned().unwrap_or_default()
                 }
-            } else if let Some(reader) =
-                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
-            {
-                segmented = true;
-                reader.stream().await?
             } else {
-                match read_operand(&*ctx.fs, ctx.cwd, file, "sort").await {
-                    Ok(t) => t,
-                    Err(mut e) => {
-                        // GNU sort's wording; trouble is status 2.
-                        let text = e.stderr.to_string();
-                        // A directory opens; GNU fails at the read.
-                        let failed = if text.ends_with(": Is a directory\n") {
-                            "sort: read failed: "
+                let path = crate::fs::vfs_join(ctx.cwd, file);
+                let text = match Operand::open(&ctx, &path).await {
+                    Ok(input) => {
+                        segmented |= matches!(input, Operand::Seekable(_));
+                        input.stream().await
+                    }
+                    Err(e) => Err(e),
+                };
+                match text {
+                    Ok(text) => text,
+                    Err(e) => {
+                        let reason = operand_reason(e)?;
+                        let failed = if reason == "Is a directory" {
+                            "read failed"
                         } else {
-                            "sort: cannot read: "
+                            "cannot read"
                         };
-                        e.stderr = text.replacen("sort: ", failed, 1).into();
-                        e.exit_code = 2;
-                        return Ok(*e);
+                        return Ok(sort_err(format!("sort: {failed}: {file}: {reason}\n")));
                     }
                 }
             };
@@ -1413,25 +1413,29 @@ impl Builtin for Uniq {
             groups.end(&mut output);
             return Ok(ExecResult::ok_bytes(output));
         }
-        if let Some(file) = files.first()
-            && file != "-"
-            && let Some(reader) =
-                super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
-        {
-            let mut input = super::InputChunks::file(reader)?;
-            while let Some(piece) = input.records(sep).await? {
-                records(&piece, sep).for_each(|line| groups.line(line, &mut output));
-                super::segments::check_output(&ctx, &output)?;
+        if let Some(file) = files.first().filter(|file| *file != "-") {
+            let path = crate::fs::vfs_join(ctx.cwd, file);
+            match Operand::open(&ctx, &path).await {
+                Ok(Operand::Seekable(reader)) => {
+                    let mut input = super::InputChunks::file(reader)?;
+                    while let Some(piece) = input.records(sep).await? {
+                        records(&piece, sep).for_each(|line| groups.line(line, &mut output));
+                        super::segments::check_output(&ctx, &output)?;
+                    }
+                }
+                Ok(Operand::Buffered(data)) => {
+                    records(&data, sep).for_each(|line| groups.line(line, &mut output))
+                }
+                Err(e) => {
+                    return Ok(ExecResult::err(
+                        format!("uniq: {file}: {}\n", operand_reason(e)?),
+                        1,
+                    ));
+                }
             }
         } else {
-            let text = match files.first().map(String::as_str) {
-                None | Some("-") => ctx.stdin.cloned().unwrap_or_default(),
-                Some(file) => match read_operand(&*ctx.fs, ctx.cwd, file, "uniq").await {
-                    Ok(text) => text,
-                    Err(e) => return Ok(*e),
-                },
-            };
-            records(text.as_bytes(), sep).for_each(|line| groups.line(line, &mut output));
+            records(ctx.stdin_bytes().unwrap_or_default(), sep)
+                .for_each(|line| groups.line(line, &mut output));
         }
         groups.end(&mut output);
 

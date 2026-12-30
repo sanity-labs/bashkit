@@ -1,8 +1,9 @@
 //! diff builtin command - compare files line by line
 
+use super::segments::{Operand, operand_reason};
 use async_trait::async_trait;
 
-use super::{Builtin, Context, read_operand};
+use super::{Builtin, Context};
 use crate::error::Result;
 use crate::interpreter::ExecResult;
 
@@ -357,41 +358,27 @@ impl Builtin for Diff {
             storage.push(ctx.lease_budget_bytes(bytes)?);
             Ok(text.lines().map(str::to_owned).collect())
         };
-        // Read file1
-        let lines1: Vec<String> = if files[0] == "-" {
-            retain(ctx.stdin.map_or("", |s| &**s))?
-        } else if let Some(reader) =
-            super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[0])).await?
-        {
-            retain(&reader.stream().await?)?
-        } else {
-            match read_operand(&*ctx.fs, ctx.cwd, &files[0], "diff").await {
-                Ok(text) => retain(&text)?,
-                // Both operands are reported; trouble is status 2.
-                Err(e) => {
-                    errors.add(ExecResult::err(e.stderr.to_string(), 2));
-                    Vec::new()
-                }
+        // Report trouble on both operands before returning status 2.
+        let mut lines = [Vec::new(), Vec::new()];
+        for (slot, file) in lines.iter_mut().zip(&files) {
+            if file == "-" {
+                *slot = retain(ctx.stdin.map_or("", |s| &**s))?;
+                continue;
             }
-        };
-
-        // Read file2
-        let lines2: Vec<String> = if files[1] == "-" {
-            retain(ctx.stdin.map_or("", |s| &**s))?
-        } else if let Some(reader) =
-            super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, &files[1])).await?
-        {
-            retain(&reader.stream().await?)?
-        } else {
-            match read_operand(&*ctx.fs, ctx.cwd, &files[1], "diff").await {
-                Ok(text) => retain(&text)?,
-                // Both operands are reported; trouble is status 2.
-                Err(e) => {
-                    errors.add(ExecResult::err(e.stderr.to_string(), 2));
-                    Vec::new()
-                }
+            let path = crate::fs::vfs_join(ctx.cwd, file);
+            let input = match Operand::open(&ctx, &path).await {
+                Ok(input) => input.stream().await,
+                Err(e) => Err(e),
+            };
+            match input {
+                Ok(text) => *slot = retain(&text)?,
+                Err(e) => errors.add(ExecResult::err(
+                    format!("diff: {file}: {}\n", operand_reason(e)?),
+                    2,
+                )),
             }
-        };
+        }
+        let [lines1, lines2] = lines;
         if !errors.is_empty() {
             return Ok(errors.finish(ExecResult::default()));
         }

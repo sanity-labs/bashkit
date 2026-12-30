@@ -1,9 +1,10 @@
 //! Cut and tr builtins - extract fields and translate characters
 
+use super::segments::{Operand, operand_reason};
 use crate::shared_sort::SharedSort as _;
 use async_trait::async_trait;
 
-use super::{Builtin, BuiltinHelper, Context, OperandErrors, read_operand};
+use super::{Builtin, BuiltinHelper, Context, OperandErrors};
 use crate::error::Result;
 use crate::interpreter::ExecResult;
 
@@ -229,24 +230,24 @@ impl Builtin for Cut {
                     continue;
                 }
 
-                if let Some(reader) =
-                    super::segments::Reader::open(&ctx, &crate::fs::vfs_join(ctx.cwd, file)).await?
-                {
-                    let mut input = super::InputChunks::file(reader)?;
-                    while let Some(piece) = input.records(line_sep).await? {
-                        process_input(&piece, &mut output);
-                        super::segments::check_output(&ctx, &output)?;
+                let path = crate::fs::vfs_join(ctx.cwd, file);
+                let result: Result<()> = async {
+                    match Operand::open(&ctx, &path).await? {
+                        Operand::Seekable(reader) => {
+                            let mut input = super::InputChunks::file(reader)?;
+                            while let Some(piece) = input.records(line_sep).await? {
+                                process_input(&piece, &mut output);
+                                super::segments::check_output(&ctx, &output)?;
+                            }
+                        }
+                        Operand::Buffered(data) => process_input(&data, &mut output),
                     }
-                    continue;
+                    Ok(())
                 }
-                let data = match read_operand(&*ctx.fs, ctx.cwd, file, "cut").await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        errors.add(*e);
-                        continue;
-                    }
-                };
-                process_input(data.as_bytes(), &mut output);
+                .await;
+                if let Err(e) = result {
+                    errors.note(format!("cut: {file}: {}", operand_reason(e)?));
+                }
             }
         }
 

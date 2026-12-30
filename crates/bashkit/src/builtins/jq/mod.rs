@@ -23,6 +23,7 @@
 //!   jq -n --slurpfile data /file.json '$data | length'
 
 use self::jaq_json::Val;
+use super::segments::{Operand, operand_reason};
 use async_trait::async_trait;
 use jaq_core::{Ctx, Vars, data};
 use jaq_std::input::{HasInputs, Inputs, RcIter};
@@ -635,26 +636,29 @@ async fn run_jq(ctx: Context<'_>, parsed: JqArgs<'_>, clock: Date) -> Result<Exe
     } else {
         for file_arg in &parsed.file_args {
             let path = resolve_path(ctx.cwd, file_arg);
-            if let Some(reader) = super::segments::Reader::open(&ctx, &path).await? {
-                let (bytes, lease) = reader.collect().await?.into_parts();
-                let text = String::from_utf8(bytes)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                retained.push(lease);
-                sources.push((Some(*file_arg), text.into()));
-                continue;
-            }
-            match ctx.fs.read_file(&path).await {
-                Ok(bytes) => {
+            let input = match Operand::open(&ctx, &path).await {
+                Ok(Operand::Seekable(reader)) => reader.collect().await.map(|data| {
+                    let (bytes, lease) = data.into_parts();
+                    retained.push(lease);
+                    (bytes, true)
+                }),
+                Ok(Operand::Buffered(bytes)) => Ok((bytes, false)),
+                Err(e) => Err(e),
+            };
+            match input {
+                Ok((bytes, charged)) => {
                     let text = String::from_utf8(bytes)
                         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                    ctx.consume_budget_input(text.len())?;
+                    if !charged {
+                        ctx.consume_budget_input(text.len())?;
+                    }
                     sources.push((Some(*file_arg), text.into()));
                 }
                 Err(e) => {
                     input_failed = true;
                     stderr_out.push_str(&format!(
                         "jq: error: Could not open file {file_arg}: {}\n",
-                        crate::error::io_error_reason(&e)
+                        operand_reason(e)?
                     ));
                 }
             }

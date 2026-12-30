@@ -1,5 +1,6 @@
 //! Word count builtin - count lines, words, bytes, and characters
 
+use super::segments::{Operand, operand_reason};
 use async_trait::async_trait;
 
 use super::{Builtin, Context};
@@ -165,22 +166,20 @@ impl Builtin for Wc {
                     ));
                     continue;
                 }
-                if let Some(reader) = super::segments::Reader::open(&ctx, &path).await? {
-                    named.push(*file);
-                    counted.push((
-                        count_chunks(super::InputChunks::file(reader)?, &flags).await?,
-                        regular,
-                    ));
-                    continue;
-                }
-                // Counting bytes/lines needs no decoded StreamData cache.
-                match ctx.fs.read_file(&path).await {
-                    Ok(data) => {
+                let counts = match Operand::open(&ctx, &path).await {
+                    Ok(Operand::Seekable(reader)) => {
+                        count_chunks(super::InputChunks::file(reader)?, &flags).await
+                    }
+                    Ok(Operand::Buffered(bytes)) => Ok(count_data(&bytes, &flags)),
+                    Err(e) => Err(e),
+                };
+                match counts {
+                    Ok(counts) => {
                         named.push(*file);
-                        counted.push((count_data(&data, &flags), regular && *file != "-"));
+                        counted.push((counts, regular && *file != "-"));
                     }
                     Err(e) => {
-                        errors.note(format!("wc: {file}: {}", crate::error::io_error_reason(&e)));
+                        errors.note(format!("wc: {file}: {}", operand_reason(e)?));
                         // GNU opens a directory, fails to read it, and still
                         // prints its (zero) counts.
                         if directory {

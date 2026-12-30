@@ -80,6 +80,12 @@ impl FileSystemExt for Log {}
 #[async_trait::async_trait]
 impl FileSystem for Log {
     async fn open_read(&self, path: &Path) -> Result<Option<Box<dyn bashkit::ReadHandle>>> {
+        if path == Path::new("/good") {
+            return Ok(Some(Box::new(Self::text("ok\n"))));
+        }
+        if path == Path::new("/missing") {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file not found").into());
+        }
         if path == Path::new("/denied") {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "read access denied").into(),
@@ -97,6 +103,7 @@ impl FileSystem for Log {
         Ok(Some(Box::new(version)))
     }
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        assert_ne!(path, Path::new("/missing"));
         assert_ne!(path, Path::new("/denied"));
         assert_ne!(path, Path::new("/out"));
         if path != Path::new("/log") {
@@ -108,6 +115,10 @@ impl FileSystem for Log {
         match p.to_str() {
             Some("/") => Ok(Metadata {
                 file_type: FileType::Directory,
+                ..Default::default()
+            }),
+            Some("/good") => Ok(Metadata {
+                size: 3,
                 ..Default::default()
             }),
             Some("/log") => Ok(Metadata {
@@ -238,6 +249,70 @@ async fn compare(data: &str, short: usize, commands: &[&str]) {
             expected.stdout.as_bytes(),
             "{cmd}"
         );
+    }
+}
+
+#[tokio::test]
+async fn failed_opens_preserve_operand_diagnostics_and_valid_output() {
+    for command in [
+        "cat /missing /log",
+        "cat /log /missing /log",
+        "cat -n /missing",
+        "cat -n /log /missing /log",
+        "set -o pipefail; cat /missing /log | head -n 1",
+        "wc -c /missing /log",
+        "wc -l /log /missing /log",
+        "cut -c1 /missing /log",
+        "sort /missing /log",
+        "uniq /missing",
+        "sed 's/a/b/' /missing",
+        "diff /missing /missing",
+    ] {
+        compare("abc\n", 2, &[command]).await;
+    }
+    #[cfg(feature = "jq")]
+    compare("42\n", 2, &["jq -s . /missing /log"]).await;
+}
+
+#[tokio::test]
+async fn refused_opens_are_never_retried_as_whole_reads() {
+    let mut bash = Log::text("ok\n").shell();
+    for (cmd, expected) in [
+        ("cat /log /denied /log", "ok\nok\n"),
+        ("wc -c /denied /log", "3 /log\n3 total\n"),
+        ("cut -c1 /denied /log", "o\n"),
+    ] {
+        let result = bash.exec(cmd).await.unwrap();
+        assert_eq!(result.exit_code, 1, "{cmd}");
+        assert!(
+            result.stderr.contains("/denied: read access denied"),
+            "{cmd}: {}",
+            result.stderr
+        );
+        assert_eq!(result.stdout, expected, "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn late_read_failure_still_visits_later_files() {
+    let mut log = Log::text("a\nb\n");
+    log.short = 2;
+    log.fail_at = Some(2);
+    let mut bash = log.shell();
+    for (cmd, expected) in [
+        ("cat /log /good", "a\nok\n"),
+        ("set -o pipefail; cat /log /good | cat", "a\nok\n"),
+        ("wc -c /log /good", "3 /good\n3 total\n"),
+        ("cut -c1 /log /good", "a\no\n"),
+    ] {
+        let result = bash.exec(cmd).await.unwrap();
+        assert_eq!(result.exit_code, 1, "{cmd}");
+        assert!(
+            result.stderr.contains("/log: read failed"),
+            "{cmd}: {}",
+            result.stderr
+        );
+        assert_eq!(result.stdout, expected, "{cmd}");
     }
 }
 

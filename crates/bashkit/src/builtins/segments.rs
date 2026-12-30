@@ -5,6 +5,38 @@ use std::{io, path::Path};
 
 pub(super) const BLOCK: usize = 64 * 1024;
 
+/// Keep the two input paths under the same operand error handling. Only
+/// an explicit decline permits a whole-file read, never a failed open.
+pub(super) enum Operand {
+    Seekable(Reader),
+    Buffered(Vec<u8>),
+}
+
+impl Operand {
+    pub(super) async fn open(ctx: &super::Context<'_>, path: &Path) -> Result<Self> {
+        match Reader::open(ctx, path).await? {
+            Some(reader) => Ok(Self::Seekable(reader)),
+            None => ctx.fs.read_file(path).await.map(Self::Buffered),
+        }
+    }
+
+    pub(super) async fn stream(self) -> Result<crate::StreamData> {
+        match self {
+            Self::Seekable(reader) => reader.stream().await,
+            Self::Buffered(bytes) => Ok(bytes.into()),
+        }
+    }
+}
+
+/// Commands may continue with the next operand after a file error.
+/// Cancellation and execution limits must still stop the entire command.
+pub(super) fn operand_reason(err: crate::Error) -> Result<String> {
+    match err {
+        crate::Error::ResourceLimit(_) | crate::Error::Cancelled => Err(err),
+        _ => Ok(crate::error::io_error_reason(&err)),
+    }
+}
+
 pub(crate) struct Reader {
     handle: Box<dyn ReadHandle>,
     pub(super) budget: Option<ExecutionBudget>,
