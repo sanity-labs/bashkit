@@ -50,6 +50,12 @@ the query and searches one candidate at a time. Unknown binary status and
 global options can require bounded collection. `tail` can seek only on
 a file or direct redirection. A pipe needs the full scan for a final suffix.
 
+Use `segments::Operand` when the command handles buffered and seekable
+files alike. An open error belongs to that operand. Keep the command's
+diagnostic and exit status, including output from other readable operands
+for `cat`, `wc`, `cut` and `jq`. Only an explicit decline permits a buffered
+retry. Cancellation and resource limits still abort execution.
+
 ### Large-file counting
 
 `wc` counts only the requested statistics. Byte counts use the borrowed buffer

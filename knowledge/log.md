@@ -1,5 +1,9 @@
 # Bashkit Knowledge Update Log
 
+## 2026-12-30
+
+* Fixed [seekable operand handling](foundations/builtins.md#seekable-inputs) so failed opens preserve command diagnostics, status and output from other files.
+
 ## 2026-12-29
 
 * Added [optional seekable file views](foundations/vfs.md#optional-seekable-reads), [bulk command support](foundations/builtins.md#seekable-inputs) and tests for large offsets, short reads, bounded search and independent append delegation.
